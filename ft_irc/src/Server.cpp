@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 
 namespace
@@ -66,9 +67,9 @@ namespace
 }
 
 Client::Client()
-	: fd(-1), passwordAccepted(false), hasNickname(false), hasUser(false),
-	  capNegotiating(false), registered(false), closing(false), forceClose(false),
-	  closeDeadline(0)
+	: fd(-1), host("localhost"), passwordAccepted(false), hasNickname(false),
+	  hasUser(false), capNegotiating(false), registered(false), closing(false),
+	  forceClose(false), closeDeadline(0)
 {
 }
 
@@ -91,10 +92,17 @@ bool Channel::isOperator(int fd) const
 Server::Server(const std::string &port, const std::string &password)
 	: listener_(-1), port_(port), password_(password)
 {
+	g_running = 1;
 	createListener(port);
-	std::signal(SIGINT, stopServer);
-	std::signal(SIGTERM, stopServer);
-	std::signal(SIGPIPE, SIG_IGN);
+	struct sigaction sa;
+	std::memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = stopServer;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGQUIT, &sa, NULL);
+	sa.sa_handler = SIG_IGN;
+	sigaction(SIGPIPE, &sa, NULL);
 }
 
 Server::~Server()
@@ -219,6 +227,7 @@ void Server::run()
 				closeClient(fd, "Connection error");
 				continue;
 			}
+			bool readMadeProgress = false;
 			if ((events & POLLIN) && !client->second.closing)
 			{
 				IoResult result = readClient(fd);
@@ -227,6 +236,8 @@ void Server::run()
 					closeClient(fd, "Connection closed");
 					continue;
 				}
+				if (result == IO_PROGRESS)
+					readMadeProgress = true;
 			}
 			client = clients_.find(fd);
 			if (client == clients_.end())
@@ -236,16 +247,18 @@ void Server::run()
 				IoResult result = writeClient(fd);
 				if (result == IO_DISCONNECTED)
 				{
-					closeClient(fd, "Send returned zero");
+					closeClient(fd, "Connection closed");
 					continue;
 				}
 			}
 			client = clients_.find(fd);
 			if (client == clients_.end())
 				continue;
-			if (events & POLLHUP)
+			if ((events & POLLHUP) && !readMadeProgress)
 			{
-				closeClient(fd, "Connection closed");
+				closeClient(fd, client->second.closing
+					&& !client->second.closeReason.empty()
+					? client->second.closeReason : "Connection closed");
 				continue;
 			}
 			if (client->second.forceClose
@@ -270,6 +283,9 @@ void Server::acceptClient()
 	}
 	Client client;
 	client.fd = fd;
+	char host[INET_ADDRSTRLEN];
+	const char *addr = inet_ntop(AF_INET, &address.sin_addr, host, sizeof(host));
+	client.host = addr != NULL ? std::string(addr) : "localhost";
 	clients_.insert(std::make_pair(fd, client));
 }
 
@@ -283,7 +299,11 @@ Server::IoResult Server::readClient(int fd)
 	if (received == 0)
 		return IO_DISCONNECTED;
 	if (received < 0)
-		return IO_DEFERRED;
+	{
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+			return IO_DEFERRED;
+		return IO_DISCONNECTED;
+	}
 	it->second.input.append(buffer, static_cast<std::size_t>(received));
 	processInput(it->second);
 	if (!it->second.closing && it->second.input.size() > MAX_INPUT_LENGTH)
@@ -308,7 +328,9 @@ Server::IoResult Server::writeClient(int fd)
 	}
 	if (sent == 0)
 		return IO_DISCONNECTED;
-	return IO_DEFERRED;
+	if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+		return IO_DEFERRED;
+	return IO_DISCONNECTED;
 }
 
 void Server::closeReadyClients()
@@ -459,6 +481,8 @@ void Server::processCommand(Client &client, const std::string &command,
 		else if (params[0] != password_)
 		{
 			numeric(client, 464, ":Password incorrect");
+			queue(client, makeTrailingLine("ERROR :Closing Link: " + client.host
+				+ " (", "Password incorrect)"));
 			beginGracefulClose(client, "Password incorrect");
 		}
 		else
@@ -486,6 +510,8 @@ void Server::processCommand(Client &client, const std::string &command,
 			numeric(client, 433, params[0] + " :Nickname is already in use");
 			return;
 		}
+		if (client.registered && client.nickname == params[0])
+			return;
 		std::string oldPrefix;
 		if (client.registered)
 			oldPrefix = clientPrefix(client);
@@ -496,6 +522,7 @@ void Server::processCommand(Client &client, const std::string &command,
 			std::string message = makeTrailingLine(oldPrefix + " NICK :",
 				client.nickname);
 			std::set<int> recipients;
+			recipients.insert(client.fd);
 			for (std::map<std::string, Channel>::const_iterator channel =
 				 channels_.begin(); channel != channels_.end(); ++channel)
 			{
@@ -588,10 +615,14 @@ void Server::processCommand(Client &client, const std::string &command,
 				+ " PONG " + SERVER_NAME + " :", params[0]));
 		return;
 	}
+	if (command == "PONG")
+		return;
 	if (command == "QUIT")
 	{
-		beginGracefulClose(client,
-			params.empty() ? "Client Quit" : params[0]);
+		std::string reason = params.empty() ? "Client Quit" : params[0];
+		queue(client, makeTrailingLine("ERROR :Closing Link: " + client.host
+			+ " (Quit: ", reason + ")"));
+		beginGracefulClose(client, reason);
 		return;
 	}
 	if (!client.registered)
@@ -631,8 +662,9 @@ void Server::processCommand(Client &client, const std::string &command,
 				continue;
 			}
 			std::string reason = params.size() > 1 ? params[1] : client.nickname;
-			removeFromChannel(client.fd, names[i], makeTrailingLine(
-				clientPrefix(client) + " PART " + names[i] + " :", reason));
+			std::string channelName = channel->name;
+			removeFromChannel(client.fd, channelName, makeTrailingLine(
+				clientPrefix(client) + " PART " + channelName + " :", reason));
 		}
 		return;
 	}
@@ -662,13 +694,14 @@ void Server::processCommand(Client &client, const std::string &command,
 			std::string names;
 			std::string namesPrefix = ":" + std::string(SERVER_NAME) + " 353 "
 				+ nicknameOrStar(client) + " * * :";
-			std::size_t available = MAX_LINE_LENGTH - namesPrefix.size();
+			std::size_t available = namesPrefix.size() < MAX_LINE_LENGTH
+				? MAX_LINE_LENGTH - namesPrefix.size() : 0;
 			bool foundUnchanneledUser = false;
 
 			for (std::map<int, Client>::const_iterator user = clients_.begin();
 				 user != clients_.end(); ++user)
 			{
-				if (!user->second.registered
+				if (!user->second.registered || user->second.closing
 					|| channelMembers.find(user->first) != channelMembers.end())
 					continue;
 
@@ -771,7 +804,7 @@ void Server::processCommand(Client &client, const std::string &command,
 			return;
 		}
 		Client *target = findNickname(params[0]);
-		if (target == NULL || !target->registered)
+		if (target == NULL || !target->registered || target->closing)
 		{
 			numeric(client, 401, params[0] + " :No such nick");
 			return;
@@ -827,17 +860,46 @@ void Server::processCommand(Client &client, const std::string &command,
 			numeric(client, 482, channel->name + " :You are not channel operator");
 			return;
 		}
-		Client *target = findNickname(params[1]);
-		if (target == NULL || !channel->hasMember(target->fd))
+		std::vector<std::string> targets = split(params[1], ',');
+		if (targets.empty())
 		{
-			numeric(client, 441, params[1] + " " + channel->name
-				+ " :They aren't on that channel");
+			numeric(client, 461, "KICK :Not enough parameters");
 			return;
 		}
-		std::string reason = params.size() > 2 ? params[2] : client.nickname;
-		removeFromChannel(target->fd, channel->name, makeTrailingLine(
-			clientPrefix(client) + " KICK " + channel->name + " "
-				+ target->nickname + " :", reason));
+		std::string reason = params.size() > 2 && !params[2].empty()
+			? params[2] : client.nickname;
+		std::string channelName = channel->name;
+		for (std::size_t i = 0; i < targets.size(); ++i)
+		{
+			channel = findChannel(channelName);
+			if (channel == NULL)
+			{
+				numeric(client, 403, channelName + " :No such channel");
+				break;
+			}
+			if (!channel->hasMember(client.fd))
+			{
+				numeric(client, 442, channel->name
+					+ " :You are not on that channel");
+				break;
+			}
+			if (!channel->isOperator(client.fd))
+			{
+				numeric(client, 482, channel->name
+					+ " :You are not channel operator");
+				break;
+			}
+			Client *target = findNickname(targets[i]);
+			if (target == NULL || !channel->hasMember(target->fd))
+			{
+				numeric(client, 441, targets[i] + " " + channel->name
+					+ " :They aren't on that channel");
+				continue;
+			}
+			removeFromChannel(target->fd, channel->name, makeTrailingLine(
+				clientPrefix(client) + " KICK " + channel->name + " "
+					+ target->nickname + " :", reason));
+		}
 		return;
 	}
 	if (command == "MODE")
@@ -846,7 +908,7 @@ void Server::processCommand(Client &client, const std::string &command,
 			&& params[0][0] != '&')
 		{
 			Client *target = findNickname(params[0]);
-			if (target == NULL)
+			if (target == NULL || !target->registered || target->closing)
 			{
 				numeric(client, 401, params[0] + " :No such nick");
 				return;
@@ -862,6 +924,8 @@ void Server::processCommand(Client &client, const std::string &command,
 				return;
 			}
 			bool adding = true;
+			char previousSign = '\0';
+			std::string appliedModes;
 			for (std::string::size_type i = 0; i < params[1].size(); ++i)
 			{
 				char mode = params[1][i];
@@ -876,12 +940,30 @@ void Server::processCommand(Client &client, const std::string &command,
 					continue;
 				}
 				std::string::size_type existing = client.userModes.find(mode);
+				bool changed = false;
 				if (adding && existing == std::string::npos)
+				{
 					client.userModes += mode;
+					changed = true;
+				}
 				else if (!adding && existing != std::string::npos)
+				{
 					client.userModes.erase(existing, 1);
+					changed = true;
+				}
+				if (changed)
+				{
+					if (previousSign != (adding ? '+' : '-'))
+					{
+						appliedModes += adding ? "+" : "-";
+						previousSign = adding ? '+' : '-';
+					}
+					appliedModes += mode;
+				}
 			}
-			numeric(client, 221, "+" + client.userModes);
+			if (!appliedModes.empty())
+				queue(client, makeTrailingLine(clientPrefix(client) + " MODE "
+					+ client.nickname + " :", appliedModes));
 			return;
 		}
 		handleMode(client, params);
@@ -903,7 +985,7 @@ void Server::processCommand(Client &client, const std::string &command,
 		for (std::map<int, Client>::const_iterator it = clients_.begin();
 			 it != clients_.end(); ++it)
 		{
-			if (it->second.registered)
+			if (it->second.registered && !it->second.closing)
 				++registeredClients;
 		}
 		numeric(client, 251, ":There are " + numberString(
@@ -936,15 +1018,23 @@ void Server::processCommand(Client &client, const std::string &command,
 
 void Server::tryRegister(Client &client)
 {
-	if (client.registered || client.capNegotiating || !client.passwordAccepted
+	if (client.registered || client.capNegotiating
 		|| !client.hasNickname || !client.hasUser)
 		return;
+	if (!client.passwordAccepted)
+	{
+		numeric(client, 464, ":Password incorrect");
+		queue(client, makeTrailingLine("ERROR :Closing Link: " + client.host
+			+ " (", "Password incorrect)"));
+		beginGracefulClose(client, "Password incorrect");
+		return;
+	}
 	client.registered = true;
 	numeric(client, 1, ":Welcome to the Internet Relay Network "
-		+ client.nickname + "!" + client.username + "@localhost");
+		+ client.nickname + "!" + client.username + "@" + client.host);
 	numeric(client, 2, ":Your host is ircserv.local, running version 1.0");
 	numeric(client, 3, ":This server was created today");
-	numeric(client, 4, "ircserv.local 1.0 itkol");
+	numeric(client, 4, "ircserv.local 1.0 iw itkol");
 	numeric(client, 422, ":MOTD file is missing");
 }
 
@@ -1012,7 +1102,8 @@ void Server::numeric(Client &client, int code, const std::string &params)
 	if (boundedParams.size() > available)
 	{
 		std::string::size_type trailing = boundedParams.find(" :");
-		if (trailing == std::string::npos || trailing + 2 > available)
+		if (boundedParams[0] != ':'
+			&& (trailing == std::string::npos || trailing + 2 > available))
 		{
 			std::cerr << "ircserv: rejected oversized numeric reply for client "
 				<< client.fd << std::endl;
@@ -1193,10 +1284,14 @@ Channel *Server::findChannel(const std::string &name)
 
 Client *Server::findNickname(const std::string &nickname)
 {
+	if (nickname.empty())
+		return NULL;
+	std::string folded = caseFold(nickname);
 	for (std::map<int, Client>::iterator it = clients_.begin();
 		 it != clients_.end(); ++it)
 	{
-		if (caseFold(it->second.nickname) == caseFold(nickname))
+		if (!it->second.nickname.empty()
+			&& caseFold(it->second.nickname) == folded)
 			return &it->second;
 	}
 	return NULL;
@@ -1204,7 +1299,7 @@ Client *Server::findNickname(const std::string &nickname)
 
 std::string Server::clientPrefix(const Client &client) const
 {
-	return ":" + client.nickname + "!" + client.username + "@localhost";
+	return ":" + client.nickname + "!" + client.username + "@" + client.host;
 }
 
 std::string Server::nicknameOrStar(const Client &client) const
@@ -1366,18 +1461,6 @@ void Server::handlePrivmsg(Client &client, const std::string &command,
 	{
 		if (!seenTargets.insert(caseFold(targets[i])).second)
 			continue;
-		std::string prefix = clientPrefix(client) + " " + command + " "
-			+ targets[i] + " :";
-		if (prefix.size() >= MAX_LINE_LENGTH)
-			continue;
-		std::size_t available = MAX_LINE_LENGTH - prefix.size();
-		std::string text = params[1];
-		text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
-		text.erase(std::remove(text.begin(), text.end(), '\n'), text.end());
-		text = text.substr(0, available);
-		if (text.empty())
-			continue;
-		std::string message = prefix + text + "\r\n";
 		if (!targets[i].empty() && (targets[i][0] == '#' || targets[i][0] == '&'))
 		{
 			Channel *channel = findChannel(targets[i]);
@@ -1387,9 +1470,17 @@ void Server::handlePrivmsg(Client &client, const std::string &command,
 					numeric(client, 403, targets[i] + " :No such channel");
 				continue;
 			}
-			// Without channel mode +n, IRC permits messages from non-members.
-			// This server does not implement +n, so do not block them.
-			sendToChannel(*channel, message, client.fd);
+			if (!channel->hasMember(client.fd))
+			{
+				if (!notice)
+					numeric(client, 404, channel->name
+						+ " :Cannot send to channel");
+				continue;
+			}
+			std::string message = makeTrailingLine(clientPrefix(client) + " "
+				+ command + " " + channel->name + " :", params[1]);
+			if (!message.empty())
+				sendToChannel(*channel, message, client.fd);
 			continue;
 		}
 		Client *recipient = findNickname(targets[i]);
@@ -1402,7 +1493,10 @@ void Server::handlePrivmsg(Client &client, const std::string &command,
 		if (!notice && !recipient->awayMessage.empty())
 			numeric(client, 301, recipient->nickname + " :"
 				+ recipient->awayMessage);
-		queue(*recipient, message);
+		std::string message = makeTrailingLine(clientPrefix(client) + " "
+			+ command + " " + recipient->nickname + " :", params[1]);
+		if (!message.empty())
+			queue(*recipient, message);
 	}
 }
 
@@ -1432,10 +1526,16 @@ void Server::handleMode(Client &client, const std::vector<std::string> &params)
 			modes += "l";
 		std::string extra;
 		if (!channel->key.empty())
-			extra += " *";
+			extra += " " + (channel->hasMember(client.fd)
+				? channel->key : std::string("*"));
 		if (channel->userLimit > 0)
 			extra += " " + numberString(channel->userLimit);
 		numeric(client, 324, channel->name + " " + modes + extra);
+		return;
+	}
+	if (params.size() == 2 && (params[1] == "b" || params[1] == "+b"))
+	{
+		numeric(client, 368, channel->name + " :End of Channel Ban List");
 		return;
 	}
 	if (!channel->hasMember(client.fd))
@@ -1536,10 +1636,16 @@ void Server::handleMode(Client &client, const std::vector<std::string> &params)
 					}
 				}
 			}
-			else if (!channelKey.empty())
+			else
 			{
-				channelKey.clear();
-				changed = true;
+				if (argument < params.size()
+					&& (params[argument] == channelKey || params[argument] == "*"))
+					++argument;
+				if (!channelKey.empty())
+				{
+					channelKey.clear();
+					changed = true;
+				}
 			}
 		}
 		else if (mode == 'l')
@@ -1582,7 +1688,7 @@ void Server::handleMode(Client &client, const std::vector<std::string> &params)
 			{
 				value = params[argument++];
 				Client *target = findNickname(value);
-				if (target == NULL || target->closing)
+				if (target == NULL || !target->registered || target->closing)
 				{
 					numeric(client, 401, value + " :No such nick");
 					continue;
@@ -1598,7 +1704,7 @@ void Server::handleMode(Client &client, const std::vector<std::string> &params)
 				if (member->second != adding)
 				{
 					member->second = adding;
-					modeArgument = value;
+					modeArgument = target->nickname;
 					changed = true;
 				}
 			}
@@ -1659,10 +1765,11 @@ void Server::handleWho(Client &client, const std::vector<std::string> &params)
 		for (std::map<int, Client>::const_iterator user = clients_.begin();
 			 user != clients_.end(); ++user)
 		{
-			if (!user->second.registered)
+			if (!user->second.registered || user->second.closing)
 				continue;
 			numeric(client, 352, "* " + user->second.username
-				+ " localhost ircserv.local " + user->second.nickname
+				+ " " + user->second.host + " ircserv.local "
+				+ user->second.nickname
 				+ (user->second.awayMessage.empty() ? " H" : " G")
 				+ " :0 " + user->second.realname);
 		}
@@ -1677,10 +1784,12 @@ void Server::handleWho(Client &client, const std::vector<std::string> &params)
 			 member != channel->members.end(); ++member)
 		{
 			std::map<int, Client>::const_iterator user = clients_.find(member->first);
-			if (user == clients_.end() || !user->second.registered)
+			if (user == clients_.end() || !user->second.registered
+				|| user->second.closing)
 				continue;
 			numeric(client, 352, channel->name + " " + user->second.username
-				+ " localhost ircserv.local " + user->second.nickname
+				+ " " + user->second.host + " ircserv.local "
+				+ user->second.nickname
 				+ (user->second.awayMessage.empty() ? " H" : " G")
 				+ (member->second ? "@" : "") + " :0 "
 				+ user->second.realname);
@@ -1689,9 +1798,9 @@ void Server::handleWho(Client &client, const std::vector<std::string> &params)
 	else
 	{
 		Client *user = findNickname(params[0]);
-		if (user != NULL && user->registered)
+		if (user != NULL && user->registered && !user->closing)
 			numeric(client, 352, "* " + user->username
-				+ " localhost ircserv.local " + user->nickname
+				+ " " + user->host + " ircserv.local " + user->nickname
 				+ (user->awayMessage.empty() ? " H :0 " : " G :0 ")
 				+ user->realname);
 	}
@@ -1715,22 +1824,23 @@ void Server::handleWhois(Client &client, const std::vector<std::string> &params)
 	for (std::size_t i = 0; i < nicknames.size(); ++i)
 	{
 		Client *user = findNickname(nicknames[i]);
-		if (user == NULL || !user->registered)
+		if (user == NULL || !user->registered || user->closing)
 		{
 			numeric(client, 401, nicknames[i] + " :No such nick");
 			numeric(client, 318, nicknames[i] + " :End of /WHOIS list");
 			continue;
 		}
 		numeric(client, 311, user->nickname + " " + user->username
-			+ " localhost * :" + user->realname);
+			+ " " + user->host + " * :" + user->realname);
 		if (!user->awayMessage.empty())
 			numeric(client, 301, user->nickname + " :" + user->awayMessage);
 		std::string channelNames;
 		std::string namesPrefix = user->nickname + " :";
 		std::string numericPrefix = ":" + std::string(SERVER_NAME) + " 319 "
 			+ nicknameOrStar(client) + " ";
-		std::size_t available = MAX_LINE_LENGTH - numericPrefix.size()
-			- namesPrefix.size();
+		std::size_t prefixLength = numericPrefix.size() + namesPrefix.size();
+		std::size_t available = prefixLength < MAX_LINE_LENGTH
+			? MAX_LINE_LENGTH - prefixLength : 0;
 		for (std::map<std::string, Channel>::const_iterator channel =
 			 channels_.begin(); channel != channels_.end(); ++channel)
 		{

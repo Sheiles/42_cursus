@@ -12,6 +12,7 @@
 struct Client
 {
 	int fd;
+	std::string host;
 	std::string nickname;
 	std::string username;
 	std::string realname;
